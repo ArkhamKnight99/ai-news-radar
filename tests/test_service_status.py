@@ -109,4 +109,6 @@ def test_both_pages_load_existing_shared_assets_and_preserve_domain():
         assert f'{prefix}assets/service-status.css?v=20260909' in source
         assert 'https://news.learnprompt.pro/' in source
         assert '1625517181-jpg' not in source
-    assert (root / 'CNAME').read_text().strip() == 'news.learnprompt.pro'
+    # Fork: no CNAME, so GitHub Pages serves the default github.io host instead
+    # of claiming upstream's custom domain.
+    assert not (root / 'CNAME').exists()

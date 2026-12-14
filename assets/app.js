@@ -1212,6 +1212,14 @@ function storySourceCount(story) {
   return Math.max(1, sources.length);
 }
 
+// Independent origins (mirrors of one upstream count once). Older payloads
+// without the field fall back to the raw source count.
+function storyIndependentCount(story) {
+  const independent = Number(story && story.independent_source_count);
+  if (Number.isFinite(independent) && independent > 0) return independent;
+  return storySourceCount(story);
+}
+
 // 同一事件展开：source_count>=2 的故事可以展开看每家独立报道（标题+来源+相对时间）。
 // 去重：跳过 url 与主条目重复的信源（已经在卡片主体展示过），除非去重后一条不剩——
 // 那种情况说明所有信源 url 都和主条目一致，只能保留原始 sources 列表兜底展示。
@@ -1393,7 +1401,7 @@ function isCuratedSourceRef(ref) {
 // 热点排行区候选池：stories-merged 中 source_count>=2，按热度降序（不含栏目过滤，供 tab 计数复用）
 function hotBoardStories() {
   return hotStories(mergedStories().filter((story) =>
-    storySourceCount(story) >= 2 &&
+    storyIndependentCount(story) >= 2 &&
     storyMatchesSiteFilter(story) &&
     storyMatchesQuery(story)));
 }

@@ -361,6 +361,9 @@ PUBLIC_RAW_META_FIELDS: tuple[str, ...] = (
     "summary",
     "updated_at",
     "recency_basis",
+    "hn_points",
+    "hn_comments",
+    "publisher",
 )
 
 
@@ -2568,6 +2571,105 @@ def fetch_producthunt(session: requests.Session, now: datetime) -> list[RawItem]
     return project_raw_items(fetch_producthunt_projects(session, now))
 
 
+GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
+# Default queries stay AI-focused so the public default layer is unchanged in
+# spirit. Override with GOOGLE_NEWS_QUERIES (separate queries with "|").
+GOOGLE_NEWS_DEFAULT_QUERIES: tuple[str, ...] = (
+    "OpenAI OR Anthropic OR \"Google Gemini\"",
+    "\"AI model\" launch",
+    "\"AI agent\" OR \"AI agents\"",
+    "LLM OR \"large language model\"",
+)
+GOOGLE_NEWS_MAX_PER_QUERY = 25
+GOOGLE_NEWS_MAX_AGE_HOURS = 36
+GOOGLE_NEWS_QUERY_PAUSE_SECONDS = 0.3
+
+
+def google_news_queries() -> list[str]:
+    raw = str(os.environ.get("GOOGLE_NEWS_QUERIES") or "").strip()
+    if not raw:
+        return list(GOOGLE_NEWS_DEFAULT_QUERIES)
+    return [q.strip() for q in raw.split("|") if q.strip()]
+
+
+def strip_google_news_publisher_suffix(title: str, publisher: str) -> str:
+    """Google News titles look like "Headline - Publisher"; drop the suffix so
+    title-similarity merging can match the same story from other sources."""
+    title = str(title or "").strip()
+    publisher = str(publisher or "").strip()
+    if publisher and title.endswith(f" - {publisher}"):
+        return title[: -len(publisher) - 3].strip()
+    return title
+
+
+def parse_google_news_feed(content: bytes, query: str, now: datetime) -> list[RawItem]:
+    entries: list[dict[str, Any]]
+    if feedparser is not None:
+        entries = list(feedparser.parse(content).entries)
+    else:
+        entries = parse_feed_entries_via_xml(content)
+    out: list[RawItem] = []
+    cutoff = now - timedelta(hours=GOOGLE_NEWS_MAX_AGE_HOURS)
+    for entry in entries[:GOOGLE_NEWS_MAX_PER_QUERY]:
+        source_info = entry.get("source") or {}
+        publisher = ""
+        publisher_url = ""
+        if isinstance(source_info, dict):
+            publisher = str(source_info.get("title") or "").strip()
+            publisher_url = str(source_info.get("href") or source_info.get("url") or "").strip()
+        title, link, published = feed_entry_title_link_published(entry, now)
+        title = strip_google_news_publisher_suffix(title, publisher)
+        if not title or not link or not published:
+            continue
+        if published < cutoff or published > now + FUTURE_PUBLISH_SKEW:
+            continue
+        out.append(
+            RawItem(
+                site_id="googlenews",
+                site_name="Google News",
+                source=f"Google News · {publisher}" if publisher else "Google News",
+                title=title,
+                url=link,
+                published_at=published,
+                meta={
+                    "google_news_query": query,
+                    "publisher": publisher,
+                    "publisher_url": publisher_url,
+                },
+            )
+        )
+    return out
+
+
+def fetch_google_news(session: requests.Session, now: datetime) -> list[RawItem]:
+    """Google News keyword-search RSS. Public, no key. Each query is one feed."""
+    seen: set[str] = set()
+    out: list[RawItem] = []
+    errors: list[str] = []
+    for query in google_news_queries():
+        try:
+            resp = session.get(
+                GOOGLE_NEWS_RSS_URL,
+                params={"q": f"{query} when:1d", "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                timeout=20,
+                headers={"User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml, */*"},
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            errors.append(f"{query}: {exc}")
+            continue
+        for item in parse_google_news_feed(resp.content, query, now):
+            key = item.url
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+        time.sleep(GOOGLE_NEWS_QUERY_PAUSE_SECONDS)
+    if errors and not out:
+        raise RuntimeError("; ".join(errors[:3]))
+    return out
+
+
 def collect_all(session: requests.Session, now: datetime) -> tuple[list[RawItem], list[dict[str, Any]]]:
     tasks = [
         ("official_ai", "Official AI Updates", fetch_official_ai_updates),
@@ -2580,6 +2682,7 @@ def collect_all(session: requests.Session, now: datetime) -> tuple[list[RawItem]
         ("bestblogs", "BestBlogs", fetch_bestblogs),
         ("zeli", "Zeli", fetch_zeli),
         ("hackernews", "Hacker News", fetch_hacker_news_algolia),
+        ("googlenews", "Google News", fetch_google_news),
         ("aihubtoday", "AI HubToday", fetch_ai_hubtoday),
         ("aibase", "AIbase", fetch_aibase),
         ("aihot", "AI HOT", fetch_aihot),
@@ -3063,6 +3166,7 @@ SOURCE_TIER_BY_SITE: dict[str, tuple[str, str, int]] = {
     "zeli": ("discussion", "热议参考", 5),
     "hackernews": ("discussion", "热议参考", 5),
     "newsnow": ("discussion", "热议参考", 5),
+    "googlenews": ("ai_media", "新闻媒体", 3),
     "github_trending": ("community", "开源项目", 2),
     "producthunt": ("community", "新产品", 2),
 }
@@ -6803,6 +6907,115 @@ def story_id_for_item(item: dict[str, Any]) -> str:
     return "story_" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:12]
 
 
+# ---------------------------------------------------------------------------
+# Rising-topic rule: independent sources within a short window
+# ---------------------------------------------------------------------------
+# A story only counts as "rising" (category multi_source / 多源热议) when it is
+# picked up by RISING_MIN_SOURCES *independent* origins whose reports all fall
+# inside RISING_WINDOW_HOURS. Aggregators that relist the same upstream (e.g.
+# Zeli, NewsNow and TechURLs all mirroring Hacker News) collapse into one origin,
+# so one HN thread seen three ways no longer looks like three sources.
+RISING_MIN_SOURCES_DEFAULT = 3
+RISING_WINDOW_HOURS_DEFAULT = 12.0
+
+# Upstream platforms that several aggregators mirror. Matched against the item's
+# site_id and source label.
+ORIGIN_PLATFORM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("hackernews", re.compile(r"hacker\s*news|\bhn\b|hackernews|news\.ycombinator", re.I)),
+    ("producthunt", re.compile(r"product\s*hunt|producthunt", re.I)),
+    ("github", re.compile(r"github", re.I)),
+    ("reddit", re.compile(r"reddit", re.I)),
+)
+# Whole site_ids that are one origin no matter which account/feed they carry.
+ORIGIN_BY_SITE_ID: dict[str, str] = {
+    "hackernews": "hackernews",
+    "zeli": "hackernews",
+    # buzzing.cc/feed.json is a translated Hacker News front page.
+    "buzzing": "hackernews",
+    "producthunt": "producthunt",
+    "github_trending": "github",
+    "xapi": "x",
+    "socialdata_x": "x",
+    "followbuilders": "x",
+    # Google News is one search surface; its results are often wire copies of
+    # one report, so it counts once however many publishers it lists.
+    "googlenews": "googlenews",
+}
+# Aggregators whose `source` names the real outlet, so the outlet is the origin.
+OUTLET_SITE_IDS: frozenset[str] = frozenset({"techurls", "curated_media", "official_ai", "opmlrss", "newsnow"})
+OUTLET_NOISE_RE = re.compile(r"\b(ai\s+news|ai|news|blog|rss|feed)\b", re.I)
+
+
+def rising_thresholds() -> tuple[int, float]:
+    try:
+        min_sources = int(os.environ.get("RISING_MIN_SOURCES") or RISING_MIN_SOURCES_DEFAULT)
+    except ValueError:
+        min_sources = RISING_MIN_SOURCES_DEFAULT
+    try:
+        window_hours = float(os.environ.get("RISING_WINDOW_HOURS") or RISING_WINDOW_HOURS_DEFAULT)
+    except ValueError:
+        window_hours = RISING_WINDOW_HOURS_DEFAULT
+    return max(2, min_sources), max(1.0, window_hours)
+
+
+def origin_key_for_item(item: dict[str, Any]) -> str:
+    """The independent origin behind an item: the upstream platform for mirrors,
+    the outlet for outlet-labelled aggregators, otherwise the site itself."""
+    site_id = str(item.get("site_id") or "").strip().lower()
+    if site_id.startswith("opmlrss"):
+        site_id = "opmlrss"
+    source = str(item.get("source") or "").strip()
+    if site_id in ORIGIN_BY_SITE_ID:
+        return ORIGIN_BY_SITE_ID[site_id]
+    for origin, pattern in ORIGIN_PLATFORM_PATTERNS:
+        if pattern.search(source) or pattern.search(site_id):
+            return origin
+    if site_id in OUTLET_SITE_IDS and source:
+        outlet = OUTLET_NOISE_RE.sub(" ", source.lower())
+        outlet = re.sub(r"[^a-z0-9一-鿿]+", "", outlet)
+        if outlet:
+            return f"outlet:{outlet}"
+    return site_id or "unknown"
+
+
+def independent_source_stats(
+    items: list[dict[str, Any]],
+    window_hours: float | None = None,
+) -> dict[str, Any]:
+    """Largest set of distinct origins whose reports fit in one window.
+
+    Items without a timestamp cannot be placed in time, so they count toward
+    every window (a missing date should not hide a corroboration)."""
+    if window_hours is None:
+        window_hours = rising_thresholds()[1]
+    timed: list[tuple[datetime, str]] = []
+    untimed: set[str] = set()
+    for item in items:
+        origin = origin_key_for_item(item)
+        ts = event_time(item)
+        if ts is None:
+            untimed.add(origin)
+        else:
+            timed.append((ts, origin))
+    timed.sort(key=lambda pair: pair[0])
+    best: set[str] = set(untimed)
+    span = timedelta(hours=window_hours)
+    for start_idx, (start_ts, _) in enumerate(timed):
+        origins = set(untimed)
+        for ts, origin in timed[start_idx:]:
+            if ts - start_ts > span:
+                break
+            origins.add(origin)
+        if len(origins) > len(best):
+            best = origins
+    all_origins = untimed | {origin for _, origin in timed}
+    return {
+        "count": len(best),
+        "origins": sorted(best),
+        "total_origins": len(all_origins),
+    }
+
+
 def calculate_item_importance(
     item: dict[str, Any],
     now: datetime,
@@ -6832,7 +7045,7 @@ def story_category(score: float, primary_item: dict[str, Any], duplicate_count: 
     tier = str(primary_item.get("source_tier") or source_tier_for_site(str(primary_item.get("site_id") or "")).get("source_tier"))
     if tier == "official":
         return "official"
-    if duplicate_count >= 3:
+    if duplicate_count >= rising_thresholds()[0]:
         return "multi_source"
     if score >= 0.72:
         return "industry"
@@ -6909,9 +7122,13 @@ def build_story_record(
 ) -> dict[str, Any]:
     sorted_items = sorted(items, key=source_tier_sort_key)
     primary = choose_primary_story_item(sorted_items, now, window_hours)
-    importance = calculate_item_importance(primary, now, window_hours, duplicate_count=len(items))
+    # Heat and the rising category use independent origins inside the rising
+    # window, not raw item count: mirrors of one upstream are not corroboration.
+    independent = independent_source_stats(sorted_items)
+    independent_count = independent["count"]
+    importance = calculate_item_importance(primary, now, window_hours, duplicate_count=independent_count)
     score = importance["score"]
-    category = story_category(score, primary, len(items))
+    category = story_category(score, primary, independent_count)
     times = [ts for ts in (event_time(item) for item in sorted_items) if ts]
     # 与前端 timelineIso 的未来时间防御对齐：错标时区的条目漏到 story 层时，
     # earliest_at/latest_at 不得超过当前时间（精选模式排序/展示走的是这两个字段）
@@ -6934,13 +7151,16 @@ def build_story_record(
         "items": source_refs,
         "item_count": len(sorted_items),
         "duplicate_count": len(sorted_items),
+        "independent_source_count": independent_count,
+        "independent_sources": independent["origins"],
+        "rising": independent_count >= rising_thresholds()[0],
         "score": score,
         "importance": score,
         "importance_score": score,
         "importance_label": importance_label(category),
         "importance_breakdown": importance["breakdown"],
         "category": category,
-        "reasons": story_reasons(primary, score, len(sorted_items)),
+        "reasons": story_reasons(primary, score, independent_count),
         "earliest_at": iso(min(times)) if times else None,
         "latest_at": iso(max(times)) if times else None,
         "primary_item": {
@@ -7058,7 +7278,8 @@ def story_passes_brief_gate(story: dict[str, Any]) -> bool:
     strong score. Quiet days produce a short (possibly empty) brief instead of
     a padded one."""
     try:
-        sources = int(story.get("source_count") or 1)
+        # Prefer independent origins; older payloads only carry source_count.
+        sources = int(story.get("independent_source_count") or story.get("source_count") or 1)
     except Exception:
         sources = 1
     try:

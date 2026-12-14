@@ -131,7 +131,26 @@ baseline, then let the aggregator layer add breadth.
   Copilot. This is not a private HN API and does not require a key. It keeps
   only titles with multiple AI keyword signals and enough discussion
   (`num_comments >= 2` or `points >= 10`), so it remains a discussion/heat
-  reference rather than a broad HN firehose.
+  reference rather than a broad HN firehose. Points and comment counts are
+  published on each item as `hn_points` / `hn_comments`.
+- **Google News RSS**: reads the public keyword-search feed
+  `https://news.google.com/rss/search?q=<query> when:1d` (no key). Default
+  queries are AI-focused; set `GOOGLE_NEWS_QUERIES` (queries separated by `|`)
+  to track other topics. The ` - Publisher` suffix is stripped from titles so
+  stories merge with other sources, and the publisher is kept as `publisher`.
+  Links are Google News redirect URLs, so merging relies on title similarity.
+
+### Rising-topic rule
+
+A merged story is marked `rising: true` (category `multi_source`) only when at
+least `RISING_MIN_SOURCES` (default 3) **independent origins** report it within
+`RISING_WINDOW_HOURS` (default 12). Mirrors of one upstream count once:
+Hacker News, Zeli, Buzzing, NewsNow's HN list and TechURLs' HN list are all
+`hackernews`; X accounts are all `x`; Google News counts once however many
+publishers it lists. Outlet-labelled aggregators (TechURLs, curated media,
+OPML) count each outlet separately. Each story exposes
+`independent_source_count` and `independent_sources`; the daily-brief gate and
+the hot board use the independent count instead of raw `source_count`.
 - **WaytoAGI**: reads the public Feishu wiki update log into
   `data/waytoagi-7d.json`; the latest update day is also promoted into the
   community signal lane so it can appear under the Community tab without
