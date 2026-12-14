@@ -176,13 +176,25 @@ def check_site(hostname, pages=None, now=None, fetcher=fetch_url, timeout=10):
                             else 'Pages origin certificate metadata was not supplied; origin certificate recovery is unverified.']}
 
 
+DEFAULT_PAGES_HOSTNAME = 'arkhamknight99.github.io'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pages-json', type=Path, help='Fresh JSON from gh api repos/LearnPrompt/ai-news-radar/pages')
+    parser.add_argument('--hostname', help='Host to check; defaults to CNAME, else the fork\'s github.io host')
     parser.add_argument('--timeout', type=float, default=10, help='Per-request socket timeout, seconds (0 < timeout <= 30)')
     args = parser.parse_args(argv)
     try:
-        hostname = (ROOT / 'CNAME').read_text(encoding='utf-8').strip().lower()
+        # This fork serves from GitHub Pages' default host (no CNAME file);
+        # a CNAME file or --hostname overrides it.
+        cname = ROOT / 'CNAME'
+        if args.hostname:
+            hostname = args.hostname.strip().lower()
+        elif cname.exists():
+            hostname = cname.read_text(encoding='utf-8').strip().lower()
+        else:
+            hostname = DEFAULT_PAGES_HOSTNAME
         pages = None
         if args.pages_json:
             raw = args.pages_json.read_bytes()
